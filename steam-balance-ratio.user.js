@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 市场货币换算与挂刀比例
 // @namespace    https://github.com/hitazuki/steam-balance-ratio-userscript
-// @version      0.2.3
+// @version      0.3.0
 // @description  使用 Steam 自身的货币换算，在饰品挂单旁显示目标货币金额和税后挂刀比例。
 // @author       hitazuki
 // @license      MIT
@@ -10,8 +10,7 @@
 // @compatible   chrome
 // @compatible   edge
 // @compatible   firefox
-// @match        https://steamcommunity.com/market/listings/*/*
-// @match        https://steamcommunity.com/market/
+// @match        https://steamcommunity.com/market/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        unsafeWindow
@@ -134,6 +133,18 @@
     }
   }
 
+  function newListingAmounts(listing, owned) {
+    const currencyId = Number(owned ? listing.currencyid : listing.eCurrency) % 1000;
+    const parts = owned
+      ? [listing.price, listing.steam_fee, listing.publisher_fee]
+      : [listing.unPrice, listing.unFee];
+    if (parts.some((part) => part == null || part === "")) return null;
+    const minor = parts.map(Number);
+    if (!currencyCodeFromId(currencyId) || minor[0] <= 0
+      || !minor.every((amount) => Number.isSafeInteger(amount) && amount >= 0)) return null;
+    return { currencyId, net: minor[0] / 100, gross: minor.reduce((total, amount) => total + amount, 0) / 100 };
+  }
+
   // Allow dependency-free Node tests to import the pure calculation helpers.
   if (typeof document === "undefined" && typeof module !== "undefined" && module.exports) {
     module.exports = {
@@ -142,6 +153,7 @@
       currencyCodeFromId,
       isNoListingMessage,
       marketItemFromUrl,
+      newListingAmounts,
       parsePrice,
       ratioClass
     };
@@ -149,8 +161,15 @@
   }
 
   const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+  const ownedRows = '#tabContentsMyActiveMarketListingsRows .market_listing_row, #myListings .market_listing_row[id^="mylisting_"]';
+  const detailRows = "#searchResultsRows .market_listing_row";
+  const homePath = /^\/market\/?$/;
+  const activePath = /^\/market\/activelistings\/?$/;
   let renderTimer = null;
-  let observer = null;
+  let toolbarContext = "";
+  let listings = [];
+  let marketLoader = null;
+  let marketQueries = [];
   const steamRates = new Map();
   const steamLowestQuotes = new Map();
   const rateStates = new Map();
@@ -174,7 +193,72 @@
   }
 
   function marketItem() {
-    return marketItemFromUrl(location.href);
+    const pathItem = marketItemFromUrl(location.href);
+    if (!pathItem || !marketLoader || String(marketLoader.appid) !== pathItem.appid) return pathItem;
+    const { listingQuery, buckets, initialSelectedBucketID, initialFallbackBucketID } = marketLoader;
+    const group = listingQuery.strItemName;
+    const [routeName, routeBucket] = location.pathname.split("/").slice(4).map(decodeURIComponent);
+    const routeMatches = routeName === group || buckets.some((bucket) => bucket.bucket_id === routeName);
+    if (!routeMatches) return pathItem;
+    const filteredName = history.state?.marketQuery?.strItemName;
+    const name = [filteredName, routeBucket, routeName, initialSelectedBucketID, initialFallbackBucketID]
+      .find((candidate) => buckets.some((bucket) => bucket.bucket_id === candidate));
+    return name ? { appid: pathItem.appid, marketHashName: name } : null;
+  }
+
+  function readMarketData() {
+    const ssr = pageWindow.SSR;
+    if (!ssr) return;
+    marketLoader = (ssr.loaderData || []).map((data) => {
+      if (typeof data !== "string") return data;
+      try { return JSON.parse(data); } catch (_) { return null; }
+    }).find((data) => data?.listingQuery && Array.isArray(data.buckets));
+    try {
+      marketQueries = JSON.parse(ssr.renderContext?.queryData || "{}").queries || [];
+    } catch (_) {
+      marketQueries = [];
+    }
+  }
+
+  function reactHost(fiber) {
+    for (let child = fiber.child; child; child = child.sibling) {
+      if (child.stateNode?.nodeType === 1) return child.stateNode;
+      const host = reactHost(child);
+      if (host) return host;
+    }
+    return null;
+  }
+
+  function newMarketListings() {
+    const root = pageWindow.SSR.reactRoot?._internalRoot?.current;
+    const rows = [];
+    const isDetail = Boolean(marketItemFromUrl(location.href));
+    const ownedPage = homePath.test(location.pathname) || activePath.test(location.pathname);
+    // Steam's React components retain the numeric prices, even when only the subtotal is rendered.
+    function visit(fiber) {
+      for (let node = fiber; node; node = node.sibling) {
+        const props = node.memoizedProps;
+        if (isDetail && props?.listingQuery && Array.isArray(props.buckets)) marketLoader = props;
+        const owned = ownedPage && Boolean(props?.activeListing?.listing);
+        const source = owned ? props.activeListing : isDetail && props?.listing;
+        const listing = owned ? source.listing : source;
+        const description = source?.description;
+        if (listing?.listingid && description?.appid && description.market_hash_name) {
+          const amounts = newListingAmounts(listing, owned);
+          const row = amounts && reactHost(node);
+          if (row?.isConnected && row.getClientRects().length) {
+            const item = { appid: String(description.appid), marketHashName: description.market_hash_name };
+            const minimum = owned && Number(source.recent_price_currency) === amounts.currencyId
+              ? Number(source.market_low) / 100 : null;
+            rows.push({ row, item, owned, modern: true, amounts, minimum });
+            continue;
+          }
+        }
+        if (node.tag !== 4) visit(node.child);
+      }
+    }
+    if (root) visit(root.child);
+    return rows;
   }
 
   function marketItemNameId() {
@@ -193,10 +277,7 @@
   }
 
   function rateItem() {
-    return marketItem() || marketItemFromRow(document.querySelector(
-      '#tabContentsMyActiveMarketListingsRows .market_listing_row, '
-      + '#myListings .market_listing_row[id^="mylisting_"]'
-    ) || document.body);
+    return marketItem() || listings.find(({ item }) => item)?.item || null;
   }
 
   function buyPriceKey(targetCurrency, item = marketItem()) {
@@ -205,7 +286,10 @@
   }
 
   function detectCurrency() {
-    const walletId = Number(pageWindow.g_rgWalletInfo?.wallet_currency);
+    const marketCurrencyId = listings[0]?.amounts.currencyId || marketQueries.find(
+      (query) => query.queryKey?.[0] === "market" && query.queryKey[1] === "orderbook"
+    )?.state?.data?.eCurrency;
+    const walletId = Number(pageWindow.g_rgWalletInfo?.wallet_currency || marketCurrencyId);
     let code = null;
     if (Number.isInteger(walletId) && typeof pageWindow.GetCurrencyCode === "function") {
       try {
@@ -265,7 +349,8 @@
   }
 
   function rateKey(sourceCurrency, targetCurrency) {
-    return `${sourceCurrency}/${targetCurrency}`;
+    const item = rateItem();
+    return JSON.stringify([sourceCurrency, targetCurrency, item?.appid, item?.marketHashName]);
   }
 
   function cachedRateKey(sourceCurrency, targetCurrency) {
@@ -308,7 +393,14 @@
     hint.style.color = isError ? "#e35e5e" : "";
   }
 
-  async function loadOrderBookLowest(currencyId, currencyCode) {
+  async function loadOrderBookLowest(currencyId, currencyCode, item, allowLegacyRequest = true) {
+    const book = marketQueries.find(({ queryKey }) => queryKey?.[0] === "market"
+      && queryKey[1] === "orderbook" && String(queryKey[2]) === item?.appid
+      && queryKey[3] === item.marketHashName)?.state?.data;
+    if (Number(book?.eCurrency) === currencyId && Number(book.amtMinSellOrder) > 0) {
+      return Number(book.amtMinSellOrder) / 100;
+    }
+    if (!allowLegacyRequest || !item || item.marketHashName !== marketItem()?.marketHashName) return null;
     const itemNameId = marketItemNameId();
     if (!itemNameId) return null;
     const url = new URL("/market/itemordershistogram", location.origin);
@@ -331,9 +423,8 @@
     const key = rateKey(currency.code, targetCurrency);
     const existing = rateStates.get(key);
     const sameCurrency = currency.code === targetCurrency;
-    const detailItem = marketItem();
     if (existing === "loading") return;
-    if (existing === "ready" && (!detailItem || steamLowestQuotes.has(key))) return;
+    if (existing === "ready" || existing === "error") return;
     if (sameCurrency) {
       steamRates.set(key, 1);
     } else if (!steamRates.has(key)) {
@@ -366,7 +457,7 @@
         const url = new URL("/market/priceoverview/", location.origin);
         url.searchParams.set("appid", item.appid);
         url.searchParams.set("market_hash_name", item.marketHashName);
-        url.searchParams.set("country", pageWindow.g_strCountryCode || "PH");
+        url.searchParams.set("country", pageWindow.UserConfig?.country_code || pageWindow.g_strCountryCode || "PH");
         url.searchParams.set("currency", String(currencyId));
         return url;
       };
@@ -396,12 +487,12 @@
       if (!sourcePrice || !targetPrice) {
         quoteSource = "orderbook";
         if (sameCurrency) {
-          sourcePrice = await loadOrderBookLowest(sourceCurrencyId, currency.code);
+          sourcePrice = await loadOrderBookLowest(sourceCurrencyId, currency.code, item);
           targetPrice = sourcePrice;
         } else {
           [sourcePrice, targetPrice] = await Promise.all([
-            loadOrderBookLowest(sourceCurrencyId, currency.code),
-            loadOrderBookLowest(targetCurrencyId, targetCurrency)
+            loadOrderBookLowest(sourceCurrencyId, currency.code, item),
+            loadOrderBookLowest(targetCurrencyId, targetCurrency, item)
           ]);
         }
       }
@@ -413,7 +504,13 @@
         rate,
         updatedAt: Date.now()
       });
-      const sourceNet = sellerNetFromGross(sourcePrice);
+      const bookPrice = await loadOrderBookLowest(sourceCurrencyId, currency.code, item, false);
+      if (bookPrice) {
+        sourcePrice = bookPrice;
+        targetPrice = bookPrice * rate;
+        quoteSource = "orderbook";
+      }
+      const sourceNet = netAtLowest(item, sourcePrice, sourceCurrencyId);
       steamLowestQuotes.set(key, {
         itemKey: `${item.appid}:${item.marketHashName}`,
         sourceGross: sourcePrice,
@@ -423,7 +520,7 @@
       });
       writeCachedLowest(currency.code, item, sourcePrice);
       rateStates.set(key, "ready");
-      updateConversionHint(
+      if (key === rateKey(currency.code, targetCurrency)) updateConversionHint(
         targetCurrency,
         sameCurrency
           ? `Steam ${targetCurrency} 无需换算`
@@ -432,18 +529,41 @@
     } catch (error) {
       const cachedRate = steamRates.get(key);
       if (Number.isFinite(cachedRate) && cachedRate > 0) {
+        const bookPrice = await loadOrderBookLowest(sourceCurrencyId, currency.code, item, false).catch(() => null);
+        writeCachedLowest(currency.code, item, bookPrice);
         rateStates.set(key, "ready");
-        updateConversionHint(targetCurrency, "当前物品无报价，使用最近一次 Steam 换算率");
+        if (key === rateKey(currency.code, targetCurrency)) {
+          updateConversionHint(targetCurrency, sameCurrency
+            ? `Steam ${targetCurrency} 无需换算`
+            : "当前物品无报价，使用最近一次 Steam 换算率");
+        }
       } else {
         rateStates.set(key, "error");
-        updateConversionHint(
+        if (key === rateKey(currency.code, targetCurrency)) updateConversionHint(
           targetCurrency,
           `Steam 换算获取失败：${error.message || error}`,
           true
         );
       }
     }
-    renderRows(currency);
+    scheduleRender();
+  }
+
+  function netAtLowest(item, gross, currencyId) {
+    if (pageWindow.SSR && Number.isFinite(gross)) {
+      for (const query of marketQueries) {
+        if (query.queryKey?.[0] !== "market_item_search") continue;
+        for (const page of query.state?.data?.pages || []) {
+          const listing = page?.listings?.find((entry) =>
+            String(entry.description?.appid) === item.appid
+            && entry.description?.market_hash_name === item.marketHashName
+            && Number(entry.eCurrency) === currencyId
+            && entry.unPrice + entry.unFee === Math.round(gross * 100));
+          if (listing) return newListingAmounts(listing, false)?.net ?? null;
+        }
+      }
+    }
+    return sellerNetFromGross(gross);
   }
 
   function positiveAmountsFromElement(element, currencyCode) {
@@ -612,6 +732,13 @@
         #${SCRIPT_ID}-lowest-fallback { grid-template-columns: 1fr; }
         #${SCRIPT_ID}-lowest-fallback .${SCRIPT_ID}-fallback-note { grid-column: 1; }
       }
+      .${SCRIPT_ID}-result.${SCRIPT_ID}-modern-result {
+        position: static; width: auto; transform: none; margin-top: 6px;
+        grid-column: 1 / -1; grid-template-columns: minmax(40px, auto) minmax(40px, 1fr);
+        white-space: normal; text-align: start;
+      }
+      .${SCRIPT_ID}-modern-result .${SCRIPT_ID}-ratio { grid-column: auto; text-align: right; }
+      #${SCRIPT_ID}-toolbar.${SCRIPT_ID}-modern-toolbar { margin: 12px auto; width: min(96%, 1200px); }
     `;
     document.head.appendChild(style);
   }
@@ -619,7 +746,13 @@
   function createToolbar(currency) {
     const existing = document.getElementById(`${SCRIPT_ID}-toolbar`);
     if (existing) return existing;
-    const results = document.getElementById("searchResults")
+    if (pageWindow.SSR && homePath.test(location.pathname) && !listings.length) return null;
+    const heading = pageWindow.SSR && document.querySelector('a[href$="/market/"] h1');
+    const marketHeader = heading?.closest("a")?.parentElement?.parentElement?.parentElement;
+    const modernAnchor = marketItemFromUrl(location.href)
+      ? document.querySelector("h2.h9k0m4mdzeY-") || marketHeader
+      : marketHeader;
+    const results = modernAnchor || document.getElementById("searchResults")
       || document.getElementById("searchResultsRows")?.parentElement
       || document.getElementById("myListings")
       || document.getElementById("tabContentsMyActiveMarketListings")?.parentElement;
@@ -631,8 +764,8 @@
     toolbar.innerHTML = `
       <div class="${SCRIPT_ID}-field">
         <label>Steam 货币</label>
-        <div class="${SCRIPT_ID}-source" title="${currency.detected ? "由 Steam 钱包货币编号自动识别" : "未检测到钱包货币，使用手动设置"}">
-          ${currency.code}${currency.detected ? "（自动）" : "（手动）"}
+        <div class="${SCRIPT_ID}-source" title="${currency.detected ? "由 Steam 钱包或挂单货币编号自动识别" : "未检测到 Steam 货币，使用最近识别的货币或 USD"}">
+          ${currency.code}${currency.detected ? "（自动）" : "（备用）"}
         </div>
       </div>
       <div class="${SCRIPT_ID}-field">
@@ -649,7 +782,10 @@
       ` : ""}
       <div id="${SCRIPT_ID}-hint" class="${SCRIPT_ID}-hint"></div>
     `;
-    if (results.id === "myListings") {
+    if (modernAnchor) {
+      toolbar.classList.add(`${SCRIPT_ID}-modern-toolbar`);
+      modernAnchor.before(toolbar);
+    } else if (results.id === "myListings") {
       results.parentElement.insertBefore(toolbar, results);
     } else {
       results.insertBefore(toolbar, results.firstChild);
@@ -684,7 +820,7 @@
         const value = Number(buy.value);
         const key = buyPriceKey(target.value, currentItem);
         if (key) GM_setValue(key, Number.isFinite(value) && value > 0 ? value : "");
-        scheduleRender(currency);
+        scheduleRender();
       });
     }
     syncInputs();
@@ -698,7 +834,8 @@
     const root = document.getElementById("searchResults")
       || document.getElementById("searchResultsRows")
       || document.body;
-    const candidates = [...document.querySelectorAll(
+    const modern = document.querySelector(`#${SCRIPT_ID}-toolbar.${SCRIPT_ID}-modern-toolbar`);
+    const candidates = modern ? [] : [...document.querySelectorAll(
       ".market_listing_table_message, div, p, span"
     )].filter((node) => isNoListingMessage(node.textContent))
       .sort((left, right) =>
@@ -722,8 +859,9 @@
     }
 
     const orderSpread = document.getElementById("market_commodity_order_spread");
-    const fallbackParent = messageBlock?.parentElement || orderSpread;
-    const fallbackAnchor = messageBlock || orderSpread?.firstElementChild || null;
+    const fallbackParent = modern?.parentElement || messageBlock?.parentElement || orderSpread;
+    let fallbackAnchor = modern?.nextElementSibling || messageBlock || orderSpread?.firstElementChild || null;
+    if (fallbackAnchor && fallbackAnchor === existing) fallbackAnchor = existing.nextElementSibling;
     if (!item || !fallbackParent || visibleListingCount > 0) {
       existing?.remove();
       return;
@@ -734,15 +872,14 @@
     if (!lowest || lowest.itemKey !== `${item.appid}:${item.marketHashName}`) {
       const sourceGross = readCachedLowest(currency.code, item);
       const rate = steamRates.get(key);
-      const sourceNet = sellerNetFromGross(sourceGross);
+      const sourceNet = netAtLowest(item, sourceGross, CURRENCY_ID_BY_CODE[currency.code]);
       lowest = Number.isFinite(sourceGross) && sourceGross > 0
-        && Number.isFinite(sourceNet) && sourceNet > 0
         && Number.isFinite(rate) && rate > 0
         ? {
           itemKey: `${item.appid}:${item.marketHashName}`,
           sourceGross,
           targetGross: sourceGross * rate,
-          targetNet: sourceNet * rate,
+          targetNet: Number.isFinite(sourceNet) ? sourceNet * rate : null,
           cached: true
         }
         : null;
@@ -783,7 +920,7 @@
             ? "最低售价来自已上架列表缓存；"
             : lowest.quoteSource === "orderbook"
               ? "最低售价来自 Steam 订单深度；"
-              : "数据来自 Steam priceoverview；"}税后价按当前钱包手续费反推，卖单恢复后以实际挂单为准。
+              : "数据来自 Steam priceoverview；"}税后价参考 Steam 挂单或钱包手续费。
         </div>
       `;
     }
@@ -802,33 +939,18 @@
     const key = rateKey(currency.code, target);
     const rate = steamRates.get(key);
     const state = rateStates.get(key) || "loading";
-    const visibleListingCount = [...document.querySelectorAll(
-      "#searchResultsRows .market_listing_row"
-    )].filter((row) =>
-      row.getClientRects().length > 0 && listingAmounts(row, currency.code)
-    ).length;
+    const item = marketItem();
+    const visibleListingCount = listings.filter(({ row, owned }) =>
+      !owned && row.getClientRects().length > 0).length;
 
-    document.querySelectorAll(
-      "#searchResultsRows .market_listing_row, "
-      + "#tabContentsMyActiveMarketListingsRows .market_listing_row, "
-      + '#myListings .market_listing_row[id^="mylisting_"]'
-    ).forEach((row) => {
-      const amounts = listingAmounts(row, currency.code);
-      if (!amounts) return;
+    listings.forEach(({ row, item: rowItem, owned, amounts, modern, minimum }) => {
       const { gross, net } = amounts;
-      const owned = Boolean(row.closest(
-        "#tabContentsMyActiveMarketListingsRows, #myListings"
-      ));
-      const rowItem = marketItemFromRow(row) || marketItem();
       if (owned && rowItem) {
-        const minimum = row.querySelector(".market_listing_minimum--text")
-          || row.querySelector(".market_listing_minimum");
-        const minimumPrice = parsePrice(minimum?.textContent || "", currency.code);
-        writeCachedLowest(currency.code, rowItem, minimumPrice);
+        writeCachedLowest(currency.code, rowItem, minimum);
       }
       const buyPrice = currentBuyPrice(target, rowItem);
       const resultHost = row;
-      let result = row.querySelector(`.${SCRIPT_ID}-result`);
+      let result = row.querySelector(`:scope > .${SCRIPT_ID}-result`);
       if (!result) {
         result = document.createElement("div");
         result.className = `${SCRIPT_ID}-result`;
@@ -836,18 +958,21 @@
       } else if (result.parentElement !== resultHost) {
         resultHost.appendChild(result);
       }
-      result.classList.toggle(`${SCRIPT_ID}-owned-result`, owned);
+      const inlineBuy = owned || (modern && rowItem?.marketHashName !== item?.marketHashName);
+      result.classList.toggle(`${SCRIPT_ID}-owned-result`, inlineBuy);
+      result.classList.toggle(`${SCRIPT_ID}-modern-result`, modern);
 
-      const quote = Number.isFinite(rate)
+      const matchingCurrency = !modern || currencyCodeFromId(amounts.currencyId) === currency.code;
+      const quote = matchingCurrency && Number.isFinite(rate)
         ? calculateQuote(gross * rate, net * rate, buyPrice)
         : null;
-      const signature = JSON.stringify([gross, net, rate, buyPrice, target, state]);
+      const signature = JSON.stringify([gross, net, rate, buyPrice, target, state, rowItem, inlineBuy, matchingCurrency]);
       if (result.dataset.signature === signature) return;
       result.dataset.signature = signature;
 
       if (!quote) {
         result.classList.add(`${SCRIPT_ID}-message`);
-        const message = state === "error"
+        const message = !matchingCurrency ? `此挂单使用 ${currencyCodeFromId(amounts.currencyId)}` : state === "error"
           ? "Steam 换算获取失败"
           : state === "ready"
             ? "Steam 换算数据不可用"
@@ -862,7 +987,7 @@
       const ratioText = Number.isFinite(quote.ratio)
         ? `${quote.ratio.toFixed(2)}%`
         : "—";
-      if (owned) {
+      if (inlineBuy) {
         result.innerHTML = `
           <span class="${SCRIPT_ID}-result-label" title="买家含费价">含</span>
           <span class="${SCRIPT_ID}-result-value ${SCRIPT_ID}-gross">${formatMoney(quote.convertedGross, target)}</span>
@@ -887,7 +1012,7 @@
           if (!priceKey) return;
           const value = Number(buyInput.value);
           GM_setValue(priceKey, Number.isFinite(value) && value > 0 ? value : "");
-          scheduleRender(currency);
+          scheduleRender();
         });
       } else {
         result.innerHTML = `
@@ -904,33 +1029,75 @@
     renderLowestFallback(currency, target, visibleListingCount);
   }
 
-  function scheduleRender(currency) {
+  function scheduleRender() {
     window.clearTimeout(renderTimer);
-    renderTimer = window.setTimeout(() => renderRows(currency), 80);
+    renderTimer = window.setTimeout(refresh, 80);
+  }
+
+  function refresh() {
+    if (!marketItemFromUrl(location.href) && !homePath.test(location.pathname) && !activePath.test(location.pathname)) {
+      document.getElementById(`${SCRIPT_ID}-toolbar`)?.remove();
+      document.getElementById(`${SCRIPT_ID}-lowest-fallback`)?.remove();
+      return;
+    }
+    const root = pageWindow.SSR?.reactRoot?._internalRoot?.current;
+    if (pageWindow.SSR && (!root?.child || root.memoizedState?.isDehydrated)) return;
+    addStyles();
+    const modern = pageWindow.SSR ? newMarketListings() : [];
+    listings = modern;
+    const currency = detectCurrency();
+    if (currency.detected && settings.manualSourceCurrency !== currency.code) {
+      settings.manualSourceCurrency = currency.code;
+      saveSettings();
+    }
+    for (const row of document.querySelectorAll(`${detailRows}, ${ownedRows}`)) {
+      const amounts = listingAmounts(row, currency.code);
+      if (!amounts) continue;
+      const owned = row.matches(ownedRows);
+      const minimum = row.querySelector(".market_listing_minimum--text, .market_listing_minimum");
+      listings.push({
+        row, owned, amounts, item: marketItemFromRow(row) || marketItem(),
+        minimum: parsePrice(minimum?.textContent, currency.code)
+      });
+    }
+    const currentRows = new Set(listings.map(({ row }) => row));
+    for (const result of document.querySelectorAll(`.${SCRIPT_ID}-result`)) {
+      if (!currentRows.has(result.parentElement)) result.remove();
+    }
+
+    const context = JSON.stringify([location.pathname, marketItem(), currency.code, currency.detected]);
+    if (toolbarContext !== context) {
+      document.getElementById(`${SCRIPT_ID}-toolbar`)?.remove();
+      toolbarContext = context;
+    }
+    const toolbar = createToolbar(currency);
+    if (!toolbar) return;
+    renderRows(currency);
+    const target = toolbar.querySelector(`#${SCRIPT_ID}-target`).value;
+    if (rateItem() || !toolbar.dataset.waitingForItem) {
+      toolbar.dataset.waitingForItem = rateItem() ? "" : "true";
+      loadSteamRate(target, currency);
+    }
   }
 
   function init() {
-    addStyles();
-    const currency = detectCurrency();
-    settings.manualSourceCurrency = currency.code;
-    saveSettings();
-
-    const tryMount = () => {
-      const toolbar = createToolbar(currency);
-      renderRows(currency);
-      if (toolbar) {
-        const target = toolbar.querySelector(`#${SCRIPT_ID}-target`).value;
-        loadSteamRate(target, currency);
-      }
-    };
-    tryMount();
-    observer = new MutationObserver(() => {
-      if (!document.getElementById(`${SCRIPT_ID}-toolbar`)) tryMount();
-      scheduleRender(currency);
-      const target = document.getElementById(`${SCRIPT_ID}-target`)?.value;
-      if (target) loadSteamRate(target, currency);
+    readMarketData();
+    refresh();
+    new MutationObserver(scheduleRender).observe(document.body, {
+      childList: true, subtree: true, characterData: true
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("popstate", scheduleRender);
+    window.navigation?.addEventListener("currententrychange", scheduleRender);
+    if (pageWindow.SSR) {
+      let attempts = 0;
+      const hydration = window.setInterval(() => {
+        const root = pageWindow.SSR.reactRoot?._internalRoot?.current;
+        if ((root?.child && !root.memoizedState?.isDehydrated) || ++attempts === 40) {
+          window.clearInterval(hydration);
+          scheduleRender();
+        }
+      }, 250);
+    }
   }
 
   init();

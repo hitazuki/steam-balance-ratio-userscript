@@ -20,6 +20,20 @@ assert.deepEqual(
 );
 assert.equal(script.marketItemFromUrl("https://steamcommunity.com/market/"), null);
 
+assert.deepEqual(
+  script.newListingAmounts({ eCurrency: 1, unPrice: 1893, unFee: 283 }, false),
+  { currencyId: 1, net: 18.93, gross: 21.76 }
+);
+assert.deepEqual(
+  script.newListingAmounts({ eCurrency: 1, unPrice: 8, unFee: 2 }, false),
+  { currencyId: 1, net: 0.08, gross: 0.10 }
+);
+assert.deepEqual(
+  script.newListingAmounts({ currencyid: 1023, price: "1000", steam_fee: "50", publisher_fee: "100" }, true),
+  { currencyId: 23, net: 10, gross: 11.5 }
+);
+assert.equal(script.newListingAmounts({ eCurrency: 23, unPrice: 100 }, false), null);
+
 assert.equal(script.isNoListingMessage("此物品不在货架上。"), true);
 assert.equal(script.isNoListingMessage("提示：此物品不在货架上。"), true);
 assert.equal(script.isNoListingMessage("  目前无人挂出此物品。 "), true);

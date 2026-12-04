@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 市场货币换算与挂刀比例
 // @namespace    https://github.com/hitazuki/steam-balance-ratio-userscript
-// @version      0.3.0
+// @version      0.3.1
 // @description  使用 Steam 自身的货币换算，在饰品挂单旁显示目标货币金额和税后挂刀比例。
 // @author       hitazuki
 // @license      MIT
@@ -618,6 +618,37 @@
     return { gross: fallback[0], net: fallback[1], host };
   }
 
+  function sihListingRows(currencyCode) {
+    const currentItem = marketItem();
+    if (!currentItem) return [];
+    const buckets = marketLoader?.buckets || [];
+    const rows = [];
+    for (const row of document.querySelectorAll("sih-sell-orders-list .orders-table__row")) {
+      const buyer = row.querySelector(".orders-table__price");
+      const seller = row.querySelector(".orders-table__seller-price");
+      const resultHost = row.querySelector(".orders-table__cell_name");
+      // SIH adds a separate quantity label to the price of multi-item listings.
+      const buyerText = [...(buyer?.childNodes || [])]
+        .filter((node) => node.nodeType === 3).map((node) => node.textContent).join("");
+      const gross = parsePrice(buyerText, currencyCode);
+      const net = parsePrice(seller?.textContent, currencyCode);
+      if (!resultHost || !(gross > 0 && net > 0 && net <= gross)) continue;
+
+      const label = row.querySelector(".orders-table__item-name");
+      const name = [...(label?.childNodes || [])]
+        .filter((node) => node.nodeType === 3).map((node) => node.textContent).join("").trim();
+      const matches = buckets.filter((bucket) => bucket.bucket_id === name || bucket.localized_name === name);
+      const item = matches.length === 1
+        ? { appid: currentItem.appid, marketHashName: matches[0].bucket_id }
+        : buckets.length <= 1 ? currentItem : null;
+      rows.push({
+        row, resultHost, item, owned: true, sih: true, amounts: { gross, net },
+        minimum: parsePrice(row.querySelector(".orders-table__cell_market-price")?.textContent, currencyCode)
+      });
+    }
+    return rows;
+  }
+
   function addStyles() {
     if (document.getElementById(`${SCRIPT_ID}-styles`)) return;
     const style = document.createElement("style");
@@ -738,6 +769,15 @@
         white-space: normal; text-align: start;
       }
       .${SCRIPT_ID}-modern-result .${SCRIPT_ID}-ratio { grid-column: auto; text-align: right; }
+      .${SCRIPT_ID}-result.${SCRIPT_ID}-sih-result {
+        position: relative; inset: auto; transform: none; flex: 0 0 150px;
+        width: 150px; margin: 0 0 0 auto;
+      }
+      .${SCRIPT_ID}-sih-result .${SCRIPT_ID}-ratio { grid-column: auto; text-align: right; }
+      @media (max-width: 760px) {
+        .${SCRIPT_ID}-result.${SCRIPT_ID}-sih-result { flex: 0 1 125px; min-width: 100px; }
+        sih-sell-orders-list .orders-table__cell_name:has(> .${SCRIPT_ID}-sih-result) { flex-wrap: wrap; }
+      }
       #${SCRIPT_ID}-toolbar.${SCRIPT_ID}-modern-toolbar { margin: 12px auto; width: min(96%, 1200px); }
     `;
     document.head.appendChild(style);
@@ -943,24 +983,22 @@
     const visibleListingCount = listings.filter(({ row, owned }) =>
       !owned && row.getClientRects().length > 0).length;
 
-    listings.forEach(({ row, item: rowItem, owned, amounts, modern, minimum }) => {
+    listings.forEach(({ row, resultHost = row, item: rowItem, owned, amounts, modern, sih, minimum }) => {
       const { gross, net } = amounts;
       if (owned && rowItem) {
         writeCachedLowest(currency.code, rowItem, minimum);
       }
       const buyPrice = currentBuyPrice(target, rowItem);
-      const resultHost = row;
-      let result = row.querySelector(`:scope > .${SCRIPT_ID}-result`);
+      let result = resultHost.querySelector(`:scope > .${SCRIPT_ID}-result`);
       if (!result) {
         result = document.createElement("div");
         result.className = `${SCRIPT_ID}-result`;
-        resultHost.appendChild(result);
-      } else if (result.parentElement !== resultHost) {
         resultHost.appendChild(result);
       }
       const inlineBuy = owned || (modern && rowItem?.marketHashName !== item?.marketHashName);
       result.classList.toggle(`${SCRIPT_ID}-owned-result`, inlineBuy);
       result.classList.toggle(`${SCRIPT_ID}-modern-result`, modern);
+      result.classList.toggle(`${SCRIPT_ID}-sih-result`, sih);
 
       const matchingCurrency = !modern || currencyCodeFromId(amounts.currencyId) === currency.code;
       const quote = matchingCurrency && Number.isFinite(rate)
@@ -1012,6 +1050,10 @@
           if (!priceKey) return;
           const value = Number(buyInput.value);
           GM_setValue(priceKey, Number.isFinite(value) && value > 0 ? value : "");
+          const toolbarBuy = toolbar.querySelector(`#${SCRIPT_ID}-buy`);
+          if (toolbarBuy && priceKey === buyPriceKey(target, item)) {
+            toolbarBuy.value = currentBuyPrice(target, item) ?? "";
+          }
           scheduleRender();
         });
       } else {
@@ -1060,7 +1102,8 @@
         minimum: parsePrice(minimum?.textContent, currency.code)
       });
     }
-    const currentRows = new Set(listings.map(({ row }) => row));
+    listings.push(...sihListingRows(currency.code));
+    const currentRows = new Set(listings.map(({ row, resultHost = row }) => resultHost));
     for (const result of document.querySelectorAll(`.${SCRIPT_ID}-result`)) {
       if (!currentRows.has(result.parentElement)) result.remove();
     }

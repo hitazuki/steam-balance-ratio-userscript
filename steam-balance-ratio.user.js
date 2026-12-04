@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 市场货币换算与挂刀比例
 // @namespace    https://github.com/hitazuki/steam-balance-ratio-userscript
-// @version      0.3.1
+// @version      0.3.2
 // @description  使用 Steam 自身的货币换算，在饰品挂单旁显示目标货币金额和税后挂刀比例。
 // @author       hitazuki
 // @license      MIT
@@ -771,7 +771,11 @@
       .${SCRIPT_ID}-modern-result .${SCRIPT_ID}-ratio { grid-column: auto; text-align: right; }
       .${SCRIPT_ID}-result.${SCRIPT_ID}-sih-result {
         position: relative; inset: auto; transform: none; flex: 0 0 150px;
-        width: 150px; margin: 0 0 0 auto;
+        width: 150px; min-height: 41px; margin: 0 0 0 auto; padding: 4px 5px;
+        gap: 2px 3px; align-content: center;
+      }
+      .${SCRIPT_ID}-result.${SCRIPT_ID}-sih-result:not(.${SCRIPT_ID}-message) {
+        grid-template-columns: 14px minmax(0, 1fr) 14px minmax(0, 1fr);
       }
       .${SCRIPT_ID}-sih-result .${SCRIPT_ID}-ratio { grid-column: auto; text-align: right; }
       @media (max-width: 760px) {
@@ -983,7 +987,7 @@
     const visibleListingCount = listings.filter(({ row, owned }) =>
       !owned && row.getClientRects().length > 0).length;
 
-    listings.forEach(({ row, resultHost = row, item: rowItem, owned, amounts, modern, sih, minimum }) => {
+    listings.forEach(({ row, resultHost = row, item: rowItem, owned, amounts, modern = false, sih = false, minimum }) => {
       const { gross, net } = amounts;
       if (owned && rowItem) {
         writeCachedLowest(currency.code, rowItem, minimum);
@@ -1126,7 +1130,13 @@
   function init() {
     readMarketData();
     refresh();
-    new MutationObserver(scheduleRender).observe(document.body, {
+    const scriptElements = `.${SCRIPT_ID}-result, #${SCRIPT_ID}-toolbar, #${SCRIPT_ID}-lowest-fallback`;
+    new MutationObserver((records) => {
+      if (records.some(({ target }) => {
+        const element = target.nodeType === 1 ? target : target.parentElement;
+        return !element?.closest(scriptElements);
+      })) scheduleRender();
+    }).observe(document.body, {
       childList: true, subtree: true, characterData: true
     });
     window.addEventListener("popstate", scheduleRender);

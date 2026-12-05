@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 市场货币换算与挂刀比例
 // @namespace    https://github.com/hitazuki/steam-balance-ratio-userscript
-// @version      0.3.2
+// @version      0.3.3
 // @description  使用 Steam 自身的货币换算，在饰品挂单旁显示目标货币金额和税后挂刀比例。
 // @author       hitazuki
 // @license      MIT
@@ -171,7 +171,7 @@
   let marketLoader = null;
   let marketQueries = [];
   const steamRates = new Map();
-  const steamLowestQuotes = new Map();
+  const sourceLowestQuotes = new Map();
   const rateStates = new Map();
 
   function loadSettings() {
@@ -250,7 +250,7 @@
             const item = { appid: String(description.appid), marketHashName: description.market_hash_name };
             const minimum = owned && Number(source.recent_price_currency) === amounts.currencyId
               ? Number(source.market_low) / 100 : null;
-            rows.push({ row, item, owned, modern: true, amounts, minimum });
+            rows.push({ row, item, owned, modern: true, amounts, minimum, unavailable: listing.bMine || listing.asset?.amount === 0 });
             continue;
           }
         }
@@ -385,6 +385,22 @@
     GM_setValue(storageKey, { gross, updatedAt: Date.now() });
   }
 
+  function rememberSourceQuote(currency, item, gross, quoteSource) {
+    if (!Number.isFinite(gross) || gross <= 0) return;
+    const key = cachedLowestKey(currency.code, item);
+    const net = netAtLowest(item, gross, CURRENCY_ID_BY_CODE[currency.code]);
+    const existing = sourceLowestQuotes.get(key);
+    // Preserve a complete price pair when another response only includes the buyer price.
+    if (existing) {
+      const losesNet = existing.net > 0 && !(net > 0);
+      const replacesOrderBook = existing.quoteSource === "orderbook" && quoteSource !== "orderbook"
+        && (existing.net > 0 || !(net > 0));
+      if (losesNet || replacesOrderBook) return;
+    }
+    sourceLowestQuotes.set(key, { gross, net, quoteSource });
+    writeCachedLowest(currency.code, item, gross);
+  }
+
   function updateConversionHint(targetCurrency, text, isError = false) {
     const hint = document.getElementById(`${SCRIPT_ID}-hint`);
     const target = document.getElementById(`${SCRIPT_ID}-target`);
@@ -453,36 +469,23 @@
     updateConversionHint(targetCurrency, `正在获取 Steam 的 ${targetCurrency} 换算…`);
     renderRows(currency);
     try {
-      const priceUrl = (currencyId) => {
+      const fetchPrice = async (currencyId, currencyCode) => {
         const url = new URL("/market/priceoverview/", location.origin);
         url.searchParams.set("appid", item.appid);
         url.searchParams.set("market_hash_name", item.marketHashName);
         url.searchParams.set("country", pageWindow.UserConfig?.country_code || pageWindow.g_strCountryCode || "PH");
         url.searchParams.set("currency", String(currencyId));
-        return url;
-      };
-      let sourceData;
-      let targetData;
-      if (sameCurrency) {
-        const response = await fetch(priceUrl(sourceCurrencyId), { credentials: "include" });
+        const response = await fetch(url, { credentials: "include" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        sourceData = await response.json();
-        targetData = sourceData;
-      } else {
-        const [sourceResponse, targetResponse] = await Promise.all([
-          fetch(priceUrl(sourceCurrencyId), { credentials: "include" }),
-          fetch(priceUrl(targetCurrencyId), { credentials: "include" })
-        ]);
-        if (!sourceResponse.ok || !targetResponse.ok) {
-          throw new Error(`HTTP ${sourceResponse.status}/${targetResponse.status}`);
-        }
-        [sourceData, targetData] = await Promise.all([
-          sourceResponse.json(),
-          targetResponse.json()
-        ]);
-      }
-      let sourcePrice = parsePrice(sourceData.lowest_price || "", currency.code);
-      let targetPrice = parsePrice(targetData.lowest_price || "", targetCurrency);
+        const data = await response.json();
+        return parsePrice(data.lowest_price || "", currencyCode);
+      };
+      const sourceRequest = fetchPrice(sourceCurrencyId, currency.code);
+      let [sourcePrice, targetPrice] = await Promise.all([
+        sourceRequest,
+        sameCurrency ? sourceRequest : fetchPrice(targetCurrencyId, targetCurrency)
+      ]);
+      const overviewPrice = sourcePrice;
       let quoteSource = "priceoverview";
       if (!sourcePrice || !targetPrice) {
         quoteSource = "orderbook";
@@ -507,18 +510,10 @@
       const bookPrice = await loadOrderBookLowest(sourceCurrencyId, currency.code, item, false);
       if (bookPrice) {
         sourcePrice = bookPrice;
-        targetPrice = bookPrice * rate;
         quoteSource = "orderbook";
       }
-      const sourceNet = netAtLowest(item, sourcePrice, sourceCurrencyId);
-      steamLowestQuotes.set(key, {
-        itemKey: `${item.appid}:${item.marketHashName}`,
-        sourceGross: sourcePrice,
-        targetGross: targetPrice,
-        targetNet: Number.isFinite(sourceNet) ? sourceNet * rate : null,
-        quoteSource
-      });
-      writeCachedLowest(currency.code, item, sourcePrice);
+      rememberSourceQuote(currency, item, sourcePrice, quoteSource);
+      if (overviewPrice !== sourcePrice) rememberSourceQuote(currency, item, overviewPrice, "priceoverview");
       rateStates.set(key, "ready");
       if (key === rateKey(currency.code, targetCurrency)) updateConversionHint(
         targetCurrency,
@@ -530,7 +525,7 @@
       const cachedRate = steamRates.get(key);
       if (Number.isFinite(cachedRate) && cachedRate > 0) {
         const bookPrice = await loadOrderBookLowest(sourceCurrencyId, currency.code, item, false).catch(() => null);
-        writeCachedLowest(currency.code, item, bookPrice);
+        rememberSourceQuote(currency, item, bookPrice, "orderbook");
         rateStates.set(key, "ready");
         if (key === rateKey(currency.code, targetCurrency)) {
           updateConversionHint(targetCurrency, sameCurrency
@@ -647,6 +642,34 @@
       });
     }
     return rows;
+  }
+
+  function lowestVisibleListing(item, currencyCode) {
+    let lowest = null;
+    const consider = (gross, net, listingItem) => {
+      if (gross > 0 && (!lowest || gross < lowest.gross || (gross === lowest.gross && !lowest.net && net > 0))) {
+        lowest = { gross, net, item: listingItem };
+      }
+    };
+    const cards = [...document.querySelectorAll("sih-search-results-item-card")]
+      .filter((row) => row.getClientRects().length > 0);
+    if (cards.length) {
+      for (const row of cards) {
+        if (row.querySelector(".item-card__my-listing")) continue;
+        const name = row.querySelector(".item-card__image")?.getAttribute("alt");
+        if (!name) continue;
+        const gross = parsePrice(row.querySelector(".item-card__price")?.textContent, currencyCode);
+        const net = parsePrice(row.querySelector(".item-card__price-without-fee")?.textContent, currencyCode);
+        consider(gross, net > 0 && net <= gross ? net : null, { appid: item.appid, marketHashName: name });
+      }
+      return lowest;
+    }
+    for (const { row, owned, unavailable, amounts, item: listingItem } of listings) {
+      if (owned || unavailable || !listingItem || !row.getClientRects().length) continue;
+      if (amounts.currencyId && currencyCodeFromId(amounts.currencyId) !== currencyCode) continue;
+      consider(amounts.gross, amounts.net, listingItem);
+    }
+    return lowest;
   }
 
   function addStyles() {
@@ -871,7 +894,7 @@
     return toolbar;
   }
 
-  function renderLowestFallback(currency, target, visibleListingCount) {
+  function renderLowestFallback(currency, target) {
     const id = `${SCRIPT_ID}-lowest-fallback`;
     const existing = document.getElementById(id);
     const item = marketItem();
@@ -906,35 +929,28 @@
     const fallbackParent = modern?.parentElement || messageBlock?.parentElement || orderSpread;
     let fallbackAnchor = modern?.nextElementSibling || messageBlock || orderSpread?.firstElementChild || null;
     if (fallbackAnchor && fallbackAnchor === existing) fallbackAnchor = existing.nextElementSibling;
-    if (!item || !fallbackParent || visibleListingCount > 0) {
+    if (!item || !fallbackParent) {
       existing?.remove();
       return;
     }
 
-    const key = rateKey(currency.code, target);
-    let lowest = steamLowestQuotes.get(key);
-    if (!lowest || lowest.itemKey !== `${item.appid}:${item.marketHashName}`) {
-      const sourceGross = readCachedLowest(currency.code, item);
-      const rate = steamRates.get(key);
-      const sourceNet = netAtLowest(item, sourceGross, CURRENCY_ID_BY_CODE[currency.code]);
-      lowest = Number.isFinite(sourceGross) && sourceGross > 0
-        && Number.isFinite(rate) && rate > 0
-        ? {
-          itemKey: `${item.appid}:${item.marketHashName}`,
-          sourceGross,
-          targetGross: sourceGross * rate,
-          targetNet: Number.isFinite(sourceNet) ? sourceNet * rate : null,
-          cached: true
-        }
-        : null;
-      if (lowest) steamLowestQuotes.set(key, lowest);
-    }
-    if (!lowest) {
+    const rate = steamRates.get(rateKey(currency.code, target));
+    const visible = modern && lowestVisibleListing(item, currency.code);
+    const source = visible || sourceLowestQuotes.get(cachedLowestKey(currency.code, item));
+    const gross = source?.gross ?? readCachedLowest(currency.code, item);
+    if (!(gross > 0 && rate > 0)) {
       existing?.remove();
       return;
     }
+    const net = source ? source.net : netAtLowest(item, gross, CURRENCY_ID_BY_CODE[currency.code]);
+    const lowest = {
+      targetGross: gross * rate,
+      targetNet: net > 0 ? net * rate : null,
+      quoteSource: source?.quoteSource,
+      cached: !source
+    };
 
-    const buyPrice = currentBuyPrice(target, item);
+    const buyPrice = currentBuyPrice(target, visible?.item || item);
     const ratio = Number.isFinite(buyPrice) && buyPrice > 0
       && Number.isFinite(lowest.targetNet) && lowest.targetNet > 0
       ? buyPrice / lowest.targetNet * 100
@@ -946,27 +962,30 @@
         : "未填买入价";
     const signature = JSON.stringify([
       lowest.targetGross, lowest.targetNet, buyPrice, target, ratio,
-      lowest.cached, lowest.quoteSource
+      lowest.cached, lowest.quoteSource, visible?.item
     ]);
     const fallback = existing || document.createElement("div");
     fallback.id = id;
     if (fallback.dataset.signature !== signature) {
       fallback.dataset.signature = signature;
       fallback.innerHTML = `
-        <div class="${SCRIPT_ID}-fallback-title">Steam 市场最低售价参考</div>
+        <div class="${SCRIPT_ID}-fallback-title">${visible ? "当前列表最低挂单" : "Steam 市场最低售价参考"}</div>
         <div class="${SCRIPT_ID}-fallback-values">
           <span>含费最低 <strong class="${SCRIPT_ID}-gross">${formatMoney(lowest.targetGross, target)}</strong></span>
-          <span>税后估算 <strong class="${SCRIPT_ID}-net">${formatMoney(lowest.targetNet, target)}</strong></span>
+          <span>${visible ? "卖家到账" : "税后估算"} <strong class="${SCRIPT_ID}-net">${formatMoney(lowest.targetNet, target)}</strong></span>
           <span>挂刀 <strong class="${SCRIPT_ID}-ratio ${ratioClass(ratio)}">${ratioText}</strong></span>
         </div>
         <div class="${SCRIPT_ID}-fallback-note">
-          ${lowest.cached
+          ${visible ? "按当前筛选后的已加载卖单计算。" : lowest.cached
             ? "最低售价来自已上架列表缓存；"
             : lowest.quoteSource === "orderbook"
               ? "最低售价来自 Steam 订单深度；"
-              : "数据来自 Steam priceoverview；"}税后价参考 Steam 挂单或钱包手续费。
+              : "数据来自 Steam priceoverview；税后价参考 Steam 挂单或钱包手续费。"}
         </div>
       `;
+      if (visible && visible.item.marketHashName !== item.marketHashName) {
+        fallback.querySelector(`.${SCRIPT_ID}-fallback-note`).append(` ${visible.item.marketHashName}`);
+      }
     }
     if (
       fallback.parentElement !== fallbackParent
@@ -984,8 +1003,6 @@
     const rate = steamRates.get(key);
     const state = rateStates.get(key) || "loading";
     const item = marketItem();
-    const visibleListingCount = listings.filter(({ row, owned }) =>
-      !owned && row.getClientRects().length > 0).length;
 
     listings.forEach(({ row, resultHost = row, item: rowItem, owned, amounts, modern = false, sih = false, minimum }) => {
       const { gross, net } = amounts;
@@ -1072,7 +1089,7 @@
         `;
       }
     });
-    renderLowestFallback(currency, target, visibleListingCount);
+    renderLowestFallback(currency, target);
   }
 
   function scheduleRender() {

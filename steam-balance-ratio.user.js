@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Steam 市场货币换算与挂刀比例
 // @namespace    https://github.com/hitazuki/steam-balance-ratio-userscript
-// @version      0.3.3
-// @description  使用 Steam 自身的货币换算，在饰品挂单旁显示目标货币金额和税后挂刀比例。
+// @version      0.3.4
+// @description  使用 Steam 自身的货币换算，为当前最低挂单和我的挂单显示折合金额及税后挂刀比例。
 // @author       hitazuki
 // @license      MIT
 // @homepageURL  https://github.com/hitazuki/steam-balance-ratio-userscript
@@ -696,7 +696,6 @@
         color: #66c0f4; background: #101923; border: 1px solid #344c61; border-radius: 3px;
       }
       #${SCRIPT_ID}-toolbar .${SCRIPT_ID}-hint { align-self: center; color: #8f98a0; font-size: 12px; }
-      #searchResultsRows .market_listing_row,
       #tabContentsMyActiveMarketListingsRows .market_listing_row,
       #myListings .market_listing_row[id^="mylisting_"] { position: relative; }
       .${SCRIPT_ID}-result {
@@ -707,10 +706,6 @@
         border-left: 2px solid #2a475e; border-radius: 3px;
         white-space: nowrap; font: 12px/1.35 Arial, Helvetica, sans-serif;
         pointer-events: none;
-      }
-      .${SCRIPT_ID}-result-title {
-        grid-column: 1 / -1; margin-bottom: 1px; color: #8f98a0;
-        font-size: 11px; letter-spacing: .04em;
       }
       .${SCRIPT_ID}-result-label { color: #71808d; }
       .${SCRIPT_ID}-result-value {
@@ -753,7 +748,6 @@
         gap: 2px 3px; font-size: 10px; line-height: 1.25;
         pointer-events: auto;
       }
-      .${SCRIPT_ID}-owned-result .${SCRIPT_ID}-result-title { display: none; }
       .${SCRIPT_ID}-owned-result .${SCRIPT_ID}-ratio {
         grid-column: auto; text-align: right;
       }
@@ -771,18 +765,6 @@
         #${SCRIPT_ID}-toolbar { align-items: stretch; }
         #${SCRIPT_ID}-toolbar .${SCRIPT_ID}-field { flex: 1 1 140px; }
         #${SCRIPT_ID}-toolbar input, #${SCRIPT_ID}-toolbar select { width: 100%; }
-        .${SCRIPT_ID}-result {
-          top: auto; right: auto; bottom: 6px; left: 136px; width: 250px;
-          transform: none; grid-template-columns: 40px 1fr 40px 1fr;
-          gap: 2px 6px; padding: 5px 8px;
-        }
-        .${SCRIPT_ID}-result-title { display: none; }
-        .${SCRIPT_ID}-result.${SCRIPT_ID}-owned-result {
-          position: absolute; right: calc(17% + 2px); left: auto; top: 50%;
-          bottom: auto; width: 138px; margin: 0; transform: translateY(-50%);
-        }
-        .${SCRIPT_ID}-result .${SCRIPT_ID}-ratio-label { grid-column: 1; }
-        .${SCRIPT_ID}-result .${SCRIPT_ID}-ratio { grid-column: 2 / -1; text-align: left; }
         #${SCRIPT_ID}-lowest-fallback { grid-template-columns: 1fr; }
         #${SCRIPT_ID}-lowest-fallback .${SCRIPT_ID}-fallback-note { grid-column: 1; }
       }
@@ -950,7 +932,9 @@
       cached: !source
     };
 
-    const buyPrice = currentBuyPrice(target, visible?.item || item);
+    const listingBuyPrice = currentBuyPrice(target, visible?.item || item);
+    const toolbarBuyPrice = listingBuyPrice === null && visible ? currentBuyPrice(target, item) : null;
+    const buyPrice = listingBuyPrice ?? toolbarBuyPrice;
     const ratio = Number.isFinite(buyPrice) && buyPrice > 0
       && Number.isFinite(lowest.targetNet) && lowest.targetNet > 0
       ? buyPrice / lowest.targetNet * 100
@@ -962,7 +946,7 @@
         : "未填买入价";
     const signature = JSON.stringify([
       lowest.targetGross, lowest.targetNet, buyPrice, target, ratio,
-      lowest.cached, lowest.quoteSource, visible?.item
+      lowest.cached, lowest.quoteSource, visible?.item, toolbarBuyPrice
     ]);
     const fallback = existing || document.createElement("div");
     fallback.id = id;
@@ -984,7 +968,9 @@
         </div>
       `;
       if (visible && visible.item.marketHashName !== item.marketHashName) {
-        fallback.querySelector(`.${SCRIPT_ID}-fallback-note`).append(` ${visible.item.marketHashName}`);
+        const note = fallback.querySelector(`.${SCRIPT_ID}-fallback-note`);
+        note.append(` ${visible.item.marketHashName}`);
+        if (toolbarBuyPrice !== null) note.append(` · 暂用工具栏买入价 ${formatMoney(toolbarBuyPrice, target)}`);
       }
     }
     if (
@@ -1005,19 +991,18 @@
     const item = marketItem();
 
     listings.forEach(({ row, resultHost = row, item: rowItem, owned, amounts, modern = false, sih = false, minimum }) => {
+      if (!owned) return;
       const { gross, net } = amounts;
-      if (owned && rowItem) {
+      if (rowItem) {
         writeCachedLowest(currency.code, rowItem, minimum);
       }
       const buyPrice = currentBuyPrice(target, rowItem);
       let result = resultHost.querySelector(`:scope > .${SCRIPT_ID}-result`);
       if (!result) {
         result = document.createElement("div");
-        result.className = `${SCRIPT_ID}-result`;
+        result.className = `${SCRIPT_ID}-result ${SCRIPT_ID}-owned-result`;
         resultHost.appendChild(result);
       }
-      const inlineBuy = owned || (modern && rowItem?.marketHashName !== item?.marketHashName);
-      result.classList.toggle(`${SCRIPT_ID}-owned-result`, inlineBuy);
       result.classList.toggle(`${SCRIPT_ID}-modern-result`, modern);
       result.classList.toggle(`${SCRIPT_ID}-sih-result`, sih);
 
@@ -1025,7 +1010,7 @@
       const quote = matchingCurrency && Number.isFinite(rate)
         ? calculateQuote(gross * rate, net * rate, buyPrice)
         : null;
-      const signature = JSON.stringify([gross, net, rate, buyPrice, target, state, rowItem, inlineBuy, matchingCurrency]);
+      const signature = JSON.stringify([gross, net, rate, buyPrice, target, state, rowItem, matchingCurrency]);
       if (result.dataset.signature === signature) return;
       result.dataset.signature = signature;
 
@@ -1037,7 +1022,6 @@
             ? "Steam 换算数据不可用"
             : "正在获取 Steam 换算…";
         result.innerHTML = `
-          <span class="${SCRIPT_ID}-result-title">${target} 折合</span>
           <span class="${SCRIPT_ID}-ratio missing">${message}</span>
         `;
         return;
@@ -1046,8 +1030,7 @@
       const ratioText = Number.isFinite(quote.ratio)
         ? `${quote.ratio.toFixed(2)}%`
         : "—";
-      if (inlineBuy) {
-        result.innerHTML = `
+      result.innerHTML = `
           <span class="${SCRIPT_ID}-result-label" title="买家含费价">含</span>
           <span class="${SCRIPT_ID}-result-value ${SCRIPT_ID}-gross">${formatMoney(quote.convertedGross, target)}</span>
           <span class="${SCRIPT_ID}-result-label" title="卖家到账价">到</span>
@@ -1056,38 +1039,27 @@
           <input class="${SCRIPT_ID}-owned-buy" type="number" min="0" step="0.01" inputmode="decimal" aria-label="${target} 买入价">
           <span class="${SCRIPT_ID}-result-label" title="挂刀比例">刀</span>
           <span class="${SCRIPT_ID}-result-value ${SCRIPT_ID}-ratio ${ratioClass(quote.ratio)}">${ratioText}</span>
-        `;
-        const buyInput = result.querySelector(`.${SCRIPT_ID}-owned-buy`);
-        const priceKey = buyPriceKey(target, rowItem);
-        buyInput.value = buyPrice ?? "";
-        buyInput.placeholder = priceKey ? "填写" : "无法识别";
-        buyInput.disabled = !priceKey;
-        buyInput.addEventListener("click", (event) => event.stopPropagation());
-        buyInput.addEventListener("keydown", (event) => {
-          event.stopPropagation();
-          if (event.key === "Enter") buyInput.blur();
-        });
-        buyInput.addEventListener("change", () => {
-          if (!priceKey) return;
-          const value = Number(buyInput.value);
-          GM_setValue(priceKey, Number.isFinite(value) && value > 0 ? value : "");
-          const toolbarBuy = toolbar.querySelector(`#${SCRIPT_ID}-buy`);
-          if (toolbarBuy && priceKey === buyPriceKey(target, item)) {
-            toolbarBuy.value = currentBuyPrice(target, item) ?? "";
-          }
-          scheduleRender();
-        });
-      } else {
-        result.innerHTML = `
-          <span class="${SCRIPT_ID}-result-title">${target} 折合</span>
-          <span class="${SCRIPT_ID}-result-label">含费</span>
-          <span class="${SCRIPT_ID}-result-value ${SCRIPT_ID}-gross">${formatMoney(quote.convertedGross, target)}</span>
-          <span class="${SCRIPT_ID}-result-label">到账</span>
-          <span class="${SCRIPT_ID}-result-value ${SCRIPT_ID}-net">${formatMoney(quote.convertedNet, target)}</span>
-          <span class="${SCRIPT_ID}-result-label ${SCRIPT_ID}-ratio-label">挂刀</span>
-          <span class="${SCRIPT_ID}-result-value ${SCRIPT_ID}-ratio ${ratioClass(quote.ratio)}">${ratioText}</span>
-        `;
-      }
+      `;
+      const buyInput = result.querySelector(`.${SCRIPT_ID}-owned-buy`);
+      const priceKey = buyPriceKey(target, rowItem);
+      buyInput.value = buyPrice ?? "";
+      buyInput.placeholder = priceKey ? "填写" : "无法识别";
+      buyInput.disabled = !priceKey;
+      buyInput.addEventListener("click", (event) => event.stopPropagation());
+      buyInput.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+        if (event.key === "Enter") buyInput.blur();
+      });
+      buyInput.addEventListener("change", () => {
+        if (!priceKey) return;
+        const value = Number(buyInput.value);
+        GM_setValue(priceKey, Number.isFinite(value) && value > 0 ? value : "");
+        const toolbarBuy = toolbar.querySelector(`#${SCRIPT_ID}-buy`);
+        if (toolbarBuy && priceKey === buyPriceKey(target, item)) {
+          toolbarBuy.value = currentBuyPrice(target, item) ?? "";
+        }
+        scheduleRender();
+      });
     });
     renderLowestFallback(currency, target);
   }
@@ -1124,7 +1096,7 @@
       });
     }
     listings.push(...sihListingRows(currency.code));
-    const currentRows = new Set(listings.map(({ row, resultHost = row }) => resultHost));
+    const currentRows = new Set(listings.filter(({ owned }) => owned).map(({ row, resultHost = row }) => resultHost));
     for (const result of document.querySelectorAll(`.${SCRIPT_ID}-result`)) {
       if (!currentRows.has(result.parentElement)) result.remove();
     }

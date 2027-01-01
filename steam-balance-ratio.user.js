@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 市场货币换算与挂刀比例
 // @namespace    https://github.com/hitazuki/steam-balance-ratio-userscript
-// @version      0.3.4
+// @version      0.3.5
 // @description  使用 Steam 自身的货币换算，为当前最低挂单和我的挂单显示折合金额及税后挂刀比例。
 // @author       hitazuki
 // @license      MIT
@@ -774,8 +774,12 @@
         white-space: normal; text-align: start;
       }
       .${SCRIPT_ID}-modern-result .${SCRIPT_ID}-ratio { grid-column: auto; text-align: right; }
+      sih-sell-orders-list .orders-table__cell_name:has(> .${SCRIPT_ID}-sih-result) {
+        display: flex; flex-flow: row wrap; align-items: center;
+      }
       .${SCRIPT_ID}-result.${SCRIPT_ID}-sih-result {
-        position: relative; inset: auto; transform: none; flex: 0 0 150px;
+        position: relative; inset: auto; transform: none; flex: none; align-self: center;
+        max-width: 100%;
         width: 150px; min-height: 41px; margin: 0 0 0 auto; padding: 4px 5px;
         gap: 2px 3px; align-content: center;
       }
@@ -783,10 +787,6 @@
         grid-template-columns: 14px minmax(0, 1fr) 14px minmax(0, 1fr);
       }
       .${SCRIPT_ID}-sih-result .${SCRIPT_ID}-ratio { grid-column: auto; text-align: right; }
-      @media (max-width: 760px) {
-        .${SCRIPT_ID}-result.${SCRIPT_ID}-sih-result { flex: 0 1 125px; min-width: 100px; }
-        sih-sell-orders-list .orders-table__cell_name:has(> .${SCRIPT_ID}-sih-result) { flex-wrap: wrap; }
-      }
       #${SCRIPT_ID}-toolbar.${SCRIPT_ID}-modern-toolbar { margin: 12px auto; width: min(96%, 1200px); }
     `;
     document.head.appendChild(style);

@@ -8,6 +8,14 @@ const script = require(path.resolve(
   "../steam-balance-ratio.user.js"
 ));
 
+// Item name and game overlap horizontally. Keep clear of both and the date.
+assert.deepEqual(script.listingGap([
+  { left: 687, right: 838 }, { left: 82, right: 158 },
+  { left: 27, right: 72 }, { left: 82, right: 183 }, { left: 889, right: 990 }
+]), { center: 435, width: 488 });
+assert.equal(script.listingGap([{ left: 12, right: 549 }, { left: 576, right: 690 }]), null);
+assert.equal(script.listingGap([]), null);
+
 assert.equal(script.currencyCodeFromId(12), "PHP");
 assert.equal(script.currencyCodeFromId(5), "RUB");
 assert.equal(script.currencyCodeFromId(999), null);

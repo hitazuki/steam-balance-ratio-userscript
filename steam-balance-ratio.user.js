@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 市场货币换算与挂刀比例
 // @namespace    https://github.com/hitazuki/steam-balance-ratio-userscript
-// @version      0.3.6
+// @version      0.3.7
 // @description  使用 Steam 自身的货币换算，为当前最低挂单和我的挂单显示折合金额及税后挂刀比例。
 // @author       hitazuki
 // @license      MIT
@@ -145,6 +145,20 @@
     return { currencyId, net: minor[0] / 100, gross: minor.reduce((total, amount) => total + amount, 0) / 100 };
   }
 
+  function listingGap(intervals) {
+    intervals.sort((a, b) => a.left - b.left);
+    let end = intervals[0]?.right;
+    let gap = null;
+    for (const { left, right } of intervals.slice(1)) {
+      const width = left - end - 16;
+      if (width >= 64 && (!gap || width > gap.width)) {
+        gap = { center: (left + end) / 2, width };
+      }
+      end = Math.max(end, right);
+    }
+    return gap;
+  }
+
   // Allow dependency-free Node tests to import the pure calculation helpers.
   if (typeof document === "undefined" && typeof module !== "undefined" && module.exports) {
     module.exports = {
@@ -152,6 +166,7 @@
       calculateSteamRate,
       currencyCodeFromId,
       isNoListingMessage,
+      listingGap,
       marketItemFromUrl,
       newListingAmounts,
       parsePrice,
@@ -768,17 +783,23 @@
         #${SCRIPT_ID}-lowest-fallback { grid-template-columns: 1fr; }
         #${SCRIPT_ID}-lowest-fallback .${SCRIPT_ID}-fallback-note { grid-column: 1; }
       }
+      .${SCRIPT_ID}-modern-host:has(> .${SCRIPT_ID}-modern-result) { position: relative; }
       .${SCRIPT_ID}-result.${SCRIPT_ID}-modern-result {
-        position: static; transform: none; margin-top: 6px;
-        grid-column: 1 / -1; justify-self: start; align-self: start; flex: none;
-        width: min(340px, 100%); min-width: 0; align-items: center;
+        position: absolute; top: 50%; right: auto; transform: translate(-50%, -50%);
+        align-items: center;
         grid-template-columns: repeat(4, 14px minmax(0, 1fr));
-        column-gap: 5px; font-size: 11px; text-align: start;
+        font-size: 11px; text-align: start;
       }
-      @media (max-width: 600px) {
-        .${SCRIPT_ID}-result.${SCRIPT_ID}-modern-result {
-          width: min(176px, 100%); grid-template-columns: repeat(2, 14px minmax(0, 1fr));
-        }
+      .${SCRIPT_ID}-modern-result[data-compact]:not(.${SCRIPT_ID}-message) {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      }
+      .${SCRIPT_ID}-modern-result[data-compact]:not(.${SCRIPT_ID}-message) > :nth-child(-n+5),
+      .${SCRIPT_ID}-modern-result[data-compact] > .${SCRIPT_ID}-result-label,
+      .${SCRIPT_ID}-modern-result[data-compact="ratio"] > input {
+        display: none;
+      }
+      .${SCRIPT_ID}-modern-result[data-compact="ratio"]:not(.${SCRIPT_ID}-message) {
+        grid-template-columns: 1fr;
       }
       sih-sell-orders-list .orders-table__cell_name:has(> .${SCRIPT_ID}-sih-result) {
         display: flex; flex-flow: row wrap; align-items: center;
@@ -987,6 +1008,42 @@
     }
   }
 
+  function measureModernGap(result) {
+    const row = result.parentElement;
+    // Grid cells stretch into the gap. Measure their visible text instead.
+    const bounds = row.getBoundingClientRect();
+    const intervals = [];
+    const range = document.createRange();
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.textContent.trim() || result.contains(node)) continue;
+      range.selectNodeContents(node);
+      intervals.push(...range.getClientRects());
+    }
+    for (const control of row.querySelectorAll("img, svg, button, [role=button]")) {
+      if (!result.contains(control) && control.getBoundingClientRect().width < bounds.width / 2) {
+        intervals.push(...control.getClientRects());
+      }
+    }
+    const gap = listingGap(intervals.filter(rect => rect.width && rect.right > bounds.left && rect.left < bounds.right));
+    if (gap) gap.center -= bounds.left + row.clientLeft;
+    return gap;
+  }
+
+  function layoutModernResults() {
+    const panels = document.querySelectorAll(`.${SCRIPT_ID}-modern-result`);
+    const gaps = Array.from(panels, measureModernGap);
+    panels.forEach((panel, index) => {
+      const gap = gaps[index];
+      panel.style.display = gap ? "" : "none";
+      if (!gap) return;
+      panel.style.left = `${gap.center}px`;
+      panel.style.width = `${Math.min(gap.width, 340)}px`;
+      if (gap.width < 270) panel.dataset.compact = gap.width < 132 ? "ratio" : "buy";
+      else delete panel.dataset.compact;
+    });
+  }
+
   function renderRows(currency) {
     const toolbar = document.getElementById(`${SCRIPT_ID}-toolbar`);
     if (!toolbar) return;
@@ -1005,6 +1062,9 @@
       const buyPrice = currentBuyPrice(target, rowItem);
       let result = resultHost.querySelector(`:scope > .${SCRIPT_ID}-result`);
       if (!result) {
+        if (modern && getComputedStyle(resultHost).position === "static") {
+          resultHost.classList.add(`${SCRIPT_ID}-modern-host`);
+        }
         result = document.createElement("div");
         result.className = `${SCRIPT_ID}-result ${SCRIPT_ID}-owned-result`;
         resultHost.appendChild(result);
@@ -1067,6 +1127,7 @@
         scheduleRender();
       });
     });
+    layoutModernResults();
     renderLowestFallback(currency, target);
   }
 
@@ -1135,6 +1196,8 @@
       childList: true, subtree: true, characterData: true
     });
     window.addEventListener("popstate", scheduleRender);
+    window.addEventListener("resize", layoutModernResults);
+    document.fonts?.ready.then(layoutModernResults);
     window.navigation?.addEventListener("currententrychange", scheduleRender);
     if (pageWindow.SSR) {
       let attempts = 0;

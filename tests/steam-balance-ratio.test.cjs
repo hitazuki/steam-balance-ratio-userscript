@@ -16,6 +16,14 @@ assert.deepEqual(script.listingGap([
 assert.equal(script.listingGap([{ left: 12, right: 549 }, { left: 576, right: 690 }]), null);
 assert.equal(script.listingGap([]), null);
 
+// SIH's name cell ends before the date column, with no text at its right edge.
+const nameCell = [{ left: 10, right: 54 }, { left: 68, right: 143 }, { left: 68, right: 168 }];
+assert.deepEqual(script.listingGap(nameCell, 582), { center: 375, width: 398 });
+assert.deepEqual(script.listingGap(nameCell, 350), { center: 259, width: 166 });
+assert.equal(script.listingGap(nameCell, 247), null);
+assert.equal(script.listingGap([], 582), null);
+assert.equal(script.listingGap(nameCell), null);
+
 assert.equal(script.currencyCodeFromId(12), "PHP");
 assert.equal(script.currencyCodeFromId(5), "RUB");
 assert.equal(script.currencyCodeFromId(999), null);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam 市场货币换算与挂刀比例
 // @namespace    https://github.com/hitazuki/steam-balance-ratio-userscript
-// @version      0.3.7
+// @version      0.3.8
 // @description  使用 Steam 自身的货币换算，为当前最低挂单和我的挂单显示折合金额及税后挂刀比例。
 // @author       hitazuki
 // @license      MIT
@@ -145,7 +145,14 @@
     return { currencyId, net: minor[0] / 100, gross: minor.reduce((total, amount) => total + amount, 0) / 100 };
   }
 
-  function listingGap(intervals) {
+  function listingGap(intervals, nameCellRight) {
+    // SIH mounts the panel inside the name cell. The date is in the next cell.
+    if (nameCellRight !== undefined) {
+      if (!intervals.length) return null;
+      const end = Math.max(...intervals.map(rect => rect.right));
+      const width = nameCellRight - end - 16;
+      return width >= 64 ? { center: (end + nameCellRight) / 2, width } : null;
+    }
     intervals.sort((a, b) => a.left - b.left);
     let end = intervals[0]?.right;
     let gap = null;
@@ -711,16 +718,16 @@
         color: #66c0f4; background: #101923; border: 1px solid #344c61; border-radius: 3px;
       }
       #${SCRIPT_ID}-toolbar .${SCRIPT_ID}-hint { align-self: center; color: #8f98a0; font-size: 12px; }
-      #tabContentsMyActiveMarketListingsRows .market_listing_row,
-      #myListings .market_listing_row[id^="mylisting_"] { position: relative; }
+      .${SCRIPT_ID}-host:has(> .${SCRIPT_ID}-result) { position: relative; }
       .${SCRIPT_ID}-result {
-        box-sizing: border-box; position: absolute; z-index: 2; top: 50%; right: 350px;
-        width: 190px; transform: translateY(-50%); display: grid;
-        grid-template-columns: 48px minmax(0, 1fr); gap: 3px 8px; padding: 8px 10px;
+        box-sizing: border-box; position: absolute; z-index: 2; top: 50%;
+        transform: translate(-50%, -50%); display: grid; align-items: center;
+        grid-template-columns: repeat(4, 14px minmax(0, 1fr));
+        gap: 3px; padding: 4px 5px; margin: 0;
         color: #8f98a0; background: rgba(15, 27, 39, 0.78);
         border-left: 2px solid #2a475e; border-radius: 3px;
-        white-space: nowrap; font: 12px/1.35 Arial, Helvetica, sans-serif;
-        pointer-events: none;
+        white-space: nowrap; font: 11px/1.25 Arial, Helvetica, sans-serif;
+        text-align: start; pointer-events: auto;
       }
       .${SCRIPT_ID}-result-label { color: #71808d; }
       .${SCRIPT_ID}-result-value {
@@ -737,9 +744,7 @@
       .${SCRIPT_ID}-result.${SCRIPT_ID}-message {
         grid-template-columns: 1fr; text-align: center;
       }
-      .${SCRIPT_ID}-result.${SCRIPT_ID}-owned-result.${SCRIPT_ID}-message {
-        grid-template-columns: 1fr;
-      }
+      .${SCRIPT_ID}-message .${SCRIPT_ID}-ratio { overflow: hidden; text-overflow: ellipsis; }
       #${SCRIPT_ID}-lowest-fallback {
         box-sizing: border-box; display: grid; grid-template-columns: 1fr auto;
         gap: 8px 18px; margin: 0 0 12px; padding: 16px 18px;
@@ -755,16 +760,6 @@
       }
       #${SCRIPT_ID}-lowest-fallback .${SCRIPT_ID}-fallback-note {
         grid-column: 1 / -1; color: #71808d; font-size: 11px;
-      }
-      .${SCRIPT_ID}-result.${SCRIPT_ID}-owned-result {
-        position: absolute; top: 50%; right: calc(17% + 2px); width: 138px;
-        max-width: none; margin: 0; padding: 4px 5px; transform: translateY(-50%);
-        grid-template-columns: 14px minmax(0, 1fr) 14px minmax(0, 1fr);
-        gap: 2px 3px; font-size: 10px; line-height: 1.25;
-        pointer-events: auto;
-      }
-      .${SCRIPT_ID}-owned-result .${SCRIPT_ID}-ratio {
-        grid-column: auto; text-align: right;
       }
       .${SCRIPT_ID}-owned-buy {
         box-sizing: border-box; width: 100%; min-width: 0; height: 18px;
@@ -783,37 +778,17 @@
         #${SCRIPT_ID}-lowest-fallback { grid-template-columns: 1fr; }
         #${SCRIPT_ID}-lowest-fallback .${SCRIPT_ID}-fallback-note { grid-column: 1; }
       }
-      .${SCRIPT_ID}-modern-host:has(> .${SCRIPT_ID}-modern-result) { position: relative; }
-      .${SCRIPT_ID}-result.${SCRIPT_ID}-modern-result {
-        position: absolute; top: 50%; right: auto; transform: translate(-50%, -50%);
-        align-items: center;
-        grid-template-columns: repeat(4, 14px minmax(0, 1fr));
-        font-size: 11px; text-align: start;
-      }
-      .${SCRIPT_ID}-modern-result[data-compact]:not(.${SCRIPT_ID}-message) {
+      .${SCRIPT_ID}-result[data-compact]:not(.${SCRIPT_ID}-message) {
         grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       }
-      .${SCRIPT_ID}-modern-result[data-compact]:not(.${SCRIPT_ID}-message) > :nth-child(-n+5),
-      .${SCRIPT_ID}-modern-result[data-compact] > .${SCRIPT_ID}-result-label,
-      .${SCRIPT_ID}-modern-result[data-compact="ratio"] > input {
+      .${SCRIPT_ID}-result[data-compact]:not(.${SCRIPT_ID}-message) > :nth-child(-n+5),
+      .${SCRIPT_ID}-result[data-compact] > .${SCRIPT_ID}-result-label,
+      .${SCRIPT_ID}-result[data-compact="ratio"] > input {
         display: none;
       }
-      .${SCRIPT_ID}-modern-result[data-compact="ratio"]:not(.${SCRIPT_ID}-message) {
+      .${SCRIPT_ID}-result[data-compact="ratio"]:not(.${SCRIPT_ID}-message) {
         grid-template-columns: 1fr;
       }
-      sih-sell-orders-list .orders-table__cell_name:has(> .${SCRIPT_ID}-sih-result) {
-        display: flex; flex-flow: row wrap; align-items: center;
-      }
-      .${SCRIPT_ID}-result.${SCRIPT_ID}-sih-result {
-        position: relative; inset: auto; transform: none; flex: none; align-self: center;
-        max-width: 100%;
-        width: 150px; min-height: 41px; margin: 0 0 0 auto; padding: 4px 5px;
-        gap: 2px 3px; align-content: center;
-      }
-      .${SCRIPT_ID}-result.${SCRIPT_ID}-sih-result:not(.${SCRIPT_ID}-message) {
-        grid-template-columns: 14px minmax(0, 1fr) 14px minmax(0, 1fr);
-      }
-      .${SCRIPT_ID}-sih-result .${SCRIPT_ID}-ratio { grid-column: auto; text-align: right; }
       #${SCRIPT_ID}-toolbar.${SCRIPT_ID}-modern-toolbar { margin: 12px auto; width: min(96%, 1200px); }
     `;
     document.head.appendChild(style);
@@ -1008,7 +983,7 @@
     }
   }
 
-  function measureModernGap(result) {
+  function measureListingGap(result) {
     const row = result.parentElement;
     // Grid cells stretch into the gap. Measure their visible text instead.
     const bounds = row.getBoundingClientRect();
@@ -1020,19 +995,27 @@
       range.selectNodeContents(node);
       intervals.push(...range.getClientRects());
     }
-    for (const control of row.querySelectorAll("img, svg, button, [role=button]")) {
+    for (const control of row.querySelectorAll("img, svg, button, input, [role=button]")) {
       if (!result.contains(control) && control.getBoundingClientRect().width < bounds.width / 2) {
         intervals.push(...control.getClientRects());
       }
     }
-    const gap = listingGap(intervals.filter(rect => rect.width && rect.right > bounds.left && rect.left < bounds.right));
+    const isNameCell = result.classList.contains(`${SCRIPT_ID}-sih-result`);
+    const gap = listingGap(
+      intervals.filter(rect => rect.width && rect.right > bounds.left && rect.left < bounds.right),
+      isNameCell ? bounds.right : undefined
+    );
     if (gap) gap.center -= bounds.left + row.clientLeft;
     return gap;
   }
 
-  function layoutModernResults() {
-    const panels = document.querySelectorAll(`.${SCRIPT_ID}-modern-result`);
-    const gaps = Array.from(panels, measureModernGap);
+  const hostObserver = new ResizeObserver(entries => {
+    const panels = entries.map(({ target }) => target.querySelector(`:scope > .${SCRIPT_ID}-result`)).filter(Boolean);
+    layoutListingResults(panels);
+  });
+
+  function layoutListingResults(panels = document.querySelectorAll(`.${SCRIPT_ID}-result`)) {
+    const gaps = Array.from(panels, measureListingGap);
     panels.forEach((panel, index) => {
       const gap = gaps[index];
       panel.style.display = gap ? "" : "none";
@@ -1062,14 +1045,14 @@
       const buyPrice = currentBuyPrice(target, rowItem);
       let result = resultHost.querySelector(`:scope > .${SCRIPT_ID}-result`);
       if (!result) {
-        if (modern && getComputedStyle(resultHost).position === "static") {
-          resultHost.classList.add(`${SCRIPT_ID}-modern-host`);
+        if (getComputedStyle(resultHost).position === "static") {
+          resultHost.classList.add(`${SCRIPT_ID}-host`);
         }
         result = document.createElement("div");
-        result.className = `${SCRIPT_ID}-result ${SCRIPT_ID}-owned-result`;
+        result.className = `${SCRIPT_ID}-result`;
         resultHost.appendChild(result);
+        hostObserver.observe(resultHost);
       }
-      result.classList.toggle(`${SCRIPT_ID}-modern-result`, modern);
       result.classList.toggle(`${SCRIPT_ID}-sih-result`, sih);
 
       const matchingCurrency = !modern || currencyCodeFromId(amounts.currencyId) === currency.code;
@@ -1127,7 +1110,7 @@
         scheduleRender();
       });
     });
-    layoutModernResults();
+    layoutListingResults();
     renderLowestFallback(currency, target);
   }
 
@@ -1165,7 +1148,10 @@
     listings.push(...sihListingRows(currency.code));
     const currentRows = new Set(listings.filter(({ owned }) => owned).map(({ row, resultHost = row }) => resultHost));
     for (const result of document.querySelectorAll(`.${SCRIPT_ID}-result`)) {
-      if (!currentRows.has(result.parentElement)) result.remove();
+      if (!currentRows.has(result.parentElement)) {
+        hostObserver.unobserve(result.parentElement);
+        result.remove();
+      }
     }
 
     const context = JSON.stringify([location.pathname, marketItem(), currency.code, currency.detected]);
@@ -1196,8 +1182,8 @@
       childList: true, subtree: true, characterData: true
     });
     window.addEventListener("popstate", scheduleRender);
-    window.addEventListener("resize", layoutModernResults);
-    document.fonts?.ready.then(layoutModernResults);
+    window.addEventListener("resize", () => layoutListingResults());
+    document.fonts?.ready.then(() => layoutListingResults());
     window.navigation?.addEventListener("currententrychange", scheduleRender);
     if (pageWindow.SSR) {
       let attempts = 0;
